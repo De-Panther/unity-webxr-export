@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- WebGPU support for immersive VR in Unity 6 WebGPU builds, using the WebXR/WebGPU binding (XRGPUBinding). The existing display provider is used as is. Works without any flags on Meta Quest Browser 156 and later; browsers without XRGPUBinding report VR as unsupported. Tested on Quest 3 with Meta Quest Browser 157.
 
 ## [0.25.0] - 2026-05-10
 ### Changed
