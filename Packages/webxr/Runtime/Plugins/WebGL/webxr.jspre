@@ -3,6 +3,8 @@ Module['WebXR'] = Module['WebXR'] || {};
 // WebGPU support. When a Unity 6 build targets WebGPU there is no WebGL context:
 // frames reach the XR compositor through the WebXR/WebGPU binding (XRGPUBinding).
 Module['WebXR'].gpuDevice = null;
+// Devices created from an XR compatible adapter. Only one of these can be used with XRGPUBinding.
+Module['WebXR'].xrCompatibleDevices = new WeakSet();
 
 if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAdapter) {
   (function () {
@@ -12,8 +14,8 @@ if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAd
         var requestDevice = adapter.requestDevice.bind(adapter);
         adapter.requestDevice = function (descriptor) {
           return requestDevice(descriptor).then(function (device) {
-            if (device && !Module['WebXR'].gpuDevice) {
-              Module['WebXR'].gpuDevice = device;
+            if (device) {
+              Module['WebXR'].xrCompatibleDevices.add(device);
             }
             return device;
           });
@@ -23,7 +25,7 @@ if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAd
     };
     // XRGPUBinding needs a device created from an XR compatible adapter.
     // Without WebXR, or when no XR compatible adapter is found, the original request is used,
-    // and no device is kept, so VR is reported as unsupported.
+    // and the device is not marked as XR compatible, so VR is reported as unsupported.
     navigator.gpu.requestAdapter = function (options) {
       if (!navigator.xr) {
         return requestAdapter(options);
@@ -36,11 +38,13 @@ if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAd
 }
 
 // Unity's canvas texture is sampled when each eye is drawn into the XR projection layer.
+// The device that configures Unity's canvas is the one kept for XR, also after a device loss.
 if (typeof GPUCanvasContext !== 'undefined' && GPUCanvasContext.prototype.configure) {
   (function () {
     var configure = GPUCanvasContext.prototype.configure;
     GPUCanvasContext.prototype.configure = function (config) {
       if (config && (!Module['canvas'] || this.canvas === Module['canvas'])) {
+        Module['WebXR'].gpuDevice = Module['WebXR'].xrCompatibleDevices.has(config.device) ? config.device : null;
         var usage = (config.usage !== undefined) ? config.usage : GPUTextureUsage.RENDER_ATTACHMENT;
         config = Object.assign({}, config, { usage: usage | GPUTextureUsage.TEXTURE_BINDING });
       }
@@ -406,6 +410,8 @@ void main()
         this.xrEyeWidth = 0;
         this.xrEyeHeight = 0;
         this.xrSubImageWarned = false;
+        this.xrNotifyWaitFrames = 0;
+        this.xrProjectionMatrix = new Float32Array(16);
         this.init();
       }
 
@@ -1107,9 +1113,10 @@ void main()
           this.xrGpuCanvasCtx = this.canvas.getContext('webgpu');
           this.xrViewsCount = 2;
           this.prepareWebGPUFrame();
+          return true;
         } catch (error) {
           console.error('WebXR: could not create the WebGPU projection layer: ' + error);
-          session.end();
+          return false;
         }
       }
 
@@ -1136,6 +1143,21 @@ void main()
 
       XRManager.prototype.getWebGPUEyeHeight = function () {
         return this.xrEyeHeight || this.xrGpuLayer.textureHeight;
+      }
+
+      // In a WebGPU session the projection matrix is for a [0, 1] clip-space depth range.
+      // Unity expects [-1, 1], so the depth row of a copy is converted: z' = 2z - w.
+      XRManager.prototype.getProjectionMatrix = function (view) {
+        var matrix = view.projectionMatrix;
+        if (!this.isWebGPUMode) {
+          return matrix;
+        }
+        var converted = this.xrProjectionMatrix;
+        converted.set(matrix);
+        for (var column = 0; column < 4; column++) {
+          converted[column * 4 + 2] = 2 * matrix[column * 4 + 2] - matrix[column * 4 + 3];
+        }
+        return converted;
       }
 
       // Sub images are only valid during the current XRFrame.
@@ -1303,13 +1325,24 @@ void main()
         this.xrEyeWidth = 0;
         this.xrEyeHeight = 0;
         this.xrSubImageWarned = false;
+        this.xrNotifyWaitFrames = 0;
       }
 
       XRManager.prototype.onSessionStarted = function (session) {
         var webXRSettings = this.gameModule.WebXR.Settings;
         var glLayer = null;
         if (this.isWebGPUMode) {
-          this.startWebGPULayer(session, webXRSettings);
+          if (!this.startWebGPULayer(session, webXRSettings)) {
+            // Unity never started XR, so the session ends here without notifying Unity.
+            session.isInSession = false;
+            session.end().catch(function () {});
+            this.endWebGPUSession();
+            if (this.BrowserObject.resumeAsyncCallbacks) {
+              this.BrowserObject.resumeAsyncCallbacks();
+            }
+            this.BrowserObject.mainLoop.resume();
+            return;
+          }
         } else {
           var glLayerOptions = {
             alpha: true,
@@ -1432,7 +1465,7 @@ void main()
           var view = pose.views[i];
           var transformMatrix = view.transform.matrix;
           if (view.eye === "left" || view.eye === "none") {
-            HEAPF32.set(view.projectionMatrix, Module.XRSharedArrayOffset); // leftProjectionMatrix
+            HEAPF32.set(this.getProjectionMatrix(view), Module.XRSharedArrayOffset); // leftProjectionMatrix
             this.quaternionFromMatrix(0, transformMatrix, xrData.leftViewRotation);
             xrData.leftViewRotation[0] = -xrData.leftViewRotation[0];
             xrData.leftViewRotation[1] = -xrData.leftViewRotation[1];
@@ -1442,7 +1475,7 @@ void main()
             HEAPF32.set(xrData.leftViewRotation, Module.XRSharedArrayOffset + 32); // leftViewRotation
             HEAPF32.set(xrData.leftViewPosition, Module.XRSharedArrayOffset + 40); // leftViewPosition
           } else if (view.eye === 'right') {
-            HEAPF32.set(view.projectionMatrix, Module.XRSharedArrayOffset + 16); // rightProjectionMatrix
+            HEAPF32.set(this.getProjectionMatrix(view), Module.XRSharedArrayOffset + 16); // rightProjectionMatrix
             this.quaternionFromMatrix(0, transformMatrix, xrData.rightViewRotation);
             xrData.rightViewRotation[0] = -xrData.rightViewRotation[0];
             xrData.rightViewRotation[1] = -xrData.rightViewRotation[1];
@@ -1495,7 +1528,10 @@ void main()
           this.gameModule.WebXR.OnInputProfiles(JSON.stringify(inputProfiles));
         }
         
-        if (!this.didNotifyUnity && this.isWebGPUMode)
+        // Unity gets the eye size from the first sub image. Without one after about 90 frames,
+        // the layer texture size is used.
+        if (!this.didNotifyUnity && this.isWebGPUMode &&
+            (this.xrSubImages[0] || ++this.xrNotifyWaitFrames > 90))
         {
           this.notifyUnityWebGPU(session, pose);
         }
