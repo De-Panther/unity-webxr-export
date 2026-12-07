@@ -592,7 +592,10 @@ void main()
         HEAPF32[this.xrData.handLeft.enabledIndex] = 0; // XRHandData.enabled
         HEAPF32[this.xrData.handRight.enabledIndex] = 0; // XRHandData.enabled
 
-        this.gameModule.WebXR.OnEndXR();
+        // Unity is told that XR ended only if it was told that XR started.
+        if (this.didNotifyUnity) {
+          this.gameModule.WebXR.OnEndXR();
+        }
         this.didNotifyUnity = false;
         var pixelRatio = Module.devicePixelRatio || window.devicePixelRatio || 1;
         this.canvas.width = this.canvas.parentElement.clientWidth * pixelRatio;
@@ -1231,7 +1234,8 @@ void main()
         try {
           var format = subImages[0].colorTexture.format;
           var blit = this.xrGpuBlit;
-          if (!blit || blit.format !== format) {
+          // The cached objects belong to one device, which changes if Unity creates a new one.
+          if (!blit || blit.format !== format || blit.device !== device) {
             // The canvas holds sRGB encoded colors. An sRGB layer format encodes on write,
             // so the colors are decoded first to avoid encoding them twice.
             var output = /-srgb$/.test(format)
@@ -1255,6 +1259,7 @@ void main()
               '}'
             ].join('\n') });
             blit = this.xrGpuBlit = {
+              device: device,
               format: format,
               pipeline: device.createRenderPipeline({
                 layout: 'auto',

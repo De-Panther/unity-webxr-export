@@ -207,7 +207,7 @@ namespace WebXR.Interactions
 
     private void TryUpdateControllerState()
     {
-      bool enableState = enableInXR && currentXRState != WebXRState.NORMAL;
+      bool enableState = enableInXR && currentXRState != WebXRState.NORMAL && SpectatorCamera.IsSupportedInXR();
       if (enableState && (state == ControllerState.None || state == ControllerState.Ended))
       {
         StartController();

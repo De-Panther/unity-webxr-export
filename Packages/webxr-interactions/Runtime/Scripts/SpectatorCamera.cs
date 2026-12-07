@@ -63,7 +63,7 @@ namespace WebXR.Interactions
     }
 
     // In WebGPU builds the canvas is the source of the headset image, so the camera would replace it.
-    private static bool IsSupportedInXR()
+    public static bool IsSupportedInXR()
     {
 #if UNITY_6000_0_OR_NEWER
       return SystemInfo.graphicsDeviceType != GraphicsDeviceType.WebGPU;
