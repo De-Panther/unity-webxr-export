@@ -738,7 +738,67 @@ void main()
             }
             return thisXRMananger.ctx.oldBindFramebuffer(target, fbo)
           };
+
+          this.keepEyeTextureColor();
         }
+      }
+
+      // The display provider renders both eyes side by side into one texture, one pass per eye.
+      // Unity invalidates that texture's color before the second pass, and tiled GPUs (like Quest's)
+      // then drop the first eye. During XR, keep the color of that texture only.
+      XRManager.prototype.keepEyeTextureColor = function () {
+        var gl = this.ctx;
+        if (!gl.invalidateFramebuffer || !gl.texStorage2D) {
+          return;
+        }
+        var thisXRMananger = this;
+        var textureSizes = new WeakMap();
+        var recordSize = function (target, width, height) {
+          if (target == gl.TEXTURE_2D) {
+            var texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+            if (texture) {
+              textureSizes.set(texture, { width: width, height: height });
+            }
+          }
+        };
+        var texStorage2D = gl.texStorage2D;
+        gl.texStorage2D = function (target, levels, internalformat, width, height) {
+          recordSize(target, width, height);
+          return texStorage2D.apply(gl, arguments);
+        };
+        var texImage2D = gl.texImage2D;
+        gl.texImage2D = function (target, level, internalformat, width, height) {
+          if (arguments.length >= 9 && level == 0) {
+            recordSize(target, width, height);
+          }
+          return texImage2D.apply(gl, arguments);
+        };
+        var isEyeTextureBound = function (target) {
+          var session = thisXRMananger.xrSession;
+          var layer = session && session.isInSession && session.renderState.baseLayer;
+          if (!layer) {
+            return false;
+          }
+          var framebuffer = gl.getParameter(target == gl.READ_FRAMEBUFFER ? gl.READ_FRAMEBUFFER_BINDING : gl.DRAW_FRAMEBUFFER_BINDING);
+          if (!framebuffer || framebuffer === layer.framebuffer ||
+              gl.getFramebufferAttachmentParameter(target, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) != gl.TEXTURE) {
+            return false;
+          }
+          var size = textureSizes.get(gl.getFramebufferAttachmentParameter(target, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME));
+          return !!size && size.width == layer.framebufferWidth && size.height == layer.framebufferHeight;
+        };
+        var invalidateFramebuffer = gl.invalidateFramebuffer;
+        gl.invalidateFramebuffer = function (target, attachments) {
+          if (isEyeTextureBound(target)) {
+            attachments = Array.prototype.filter.call(attachments, function (attachment) {
+              return attachment < gl.COLOR_ATTACHMENT0 || attachment > gl.COLOR_ATTACHMENT15;
+            });
+            if (attachments.length == 0) {
+              return;
+            }
+          }
+          return invalidateFramebuffer.call(gl, target, attachments);
+        };
       }
     
       XRManager.prototype.unityLoaded = function (event) {
