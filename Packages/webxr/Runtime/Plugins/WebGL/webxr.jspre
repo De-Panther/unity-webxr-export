@@ -25,7 +25,7 @@ if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAd
     };
     // XRGPUBinding needs a device created from an XR compatible adapter.
     // Without WebXR, or when no XR compatible adapter is found, the original request is used,
-    // and the device is not marked as XR compatible, so VR is reported as unsupported.
+    // and the device is not marked as XR compatible, so VR and AR are reported as unsupported.
     navigator.gpu.requestAdapter = function (options) {
       if (!navigator.xr) {
         return requestAdapter(options);
@@ -493,12 +493,19 @@ void main()
         this.BrowserObject.mainLoop.pause();
         var thisXRMananger = this;
         var tempRender = function () {
+          if (thisXRMananger.isWebGPUMode) {
+            return;
+          }
           thisXRMananger.ctx.clearColor(0, 0, 0, 0);
           thisXRMananger.ctx.clear(thisXRMananger.ctx.COLOR_BUFFER_BIT | thisXRMananger.ctx.DEPTH_BUFFER_BIT);
         }
         window.requestAnimationFrame( tempRender );
+        var arRequiredFeatures = thisXRMananger.gameModule.WebXR.Settings.ARRequiredReferenceSpace;
+        if (thisXRMananger.isWebGPUMode) {
+          arRequiredFeatures = arRequiredFeatures.concat(['webgpu']);
+        }
         navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: thisXRMananger.gameModule.WebXR.Settings.ARRequiredReferenceSpace,
+          requiredFeatures: arRequiredFeatures,
           optionalFeatures: thisXRMananger.gameModule.WebXR.Settings.AROptionalFeatures
         }).then(function (session) {
           session.isImmersive = true;
@@ -1092,10 +1099,10 @@ void main()
         }
       }
     
-      // A WebGPU build presents only through XRGPUBinding with Unity's device, and only VR for now.
+      // A WebGPU build presents only through XRGPUBinding with Unity's device.
       XRManager.prototype.canPresent = function (isAR) {
         return !this.isWebGPUMode ||
-          (!isAR && typeof XRGPUBinding !== 'undefined' && !!Module['WebXR'].gpuDevice);
+          (typeof XRGPUBinding !== 'undefined' && !!Module['WebXR'].gpuDevice);
       }
 
       XRManager.prototype.startWebGPULayer = function (session, webXRSettings) {
@@ -1215,10 +1222,14 @@ void main()
         HEAPF32[Module.XRSharedArrayOffset + 52] = width;
         HEAPF32[Module.XRSharedArrayOffset + 53] = 0;
         HEAPF32[Module.XRSharedArrayOffset + 54] = eyeCount;
-        HEAPF32[Module.XRSharedArrayOffset + 55] = 0;
+        HEAPF32[Module.XRSharedArrayOffset + 55] = session.isAR ? 1 : 0;
         HEAPF32[Module.XRSharedArrayOffset + 56] = width * eyeCount;
         HEAPF32[Module.XRSharedArrayOffset + 57] = height;
-        this.gameModule.WebXR.OnStartVR(eyeCount, leftRect, rightRect);
+        if (session.isAR) {
+          this.gameModule.WebXR.OnStartAR(eyeCount, leftRect, rightRect);
+        } else {
+          this.gameModule.WebXR.OnStartVR(eyeCount, leftRect, rightRect);
+        }
         this.gameModule.WebXR.OnVisibilityChange(session.visibilityState);
         this.didNotifyUnity = true;
       }
@@ -1371,7 +1382,9 @@ void main()
           refSpaceType = webXRSettings.VRRequiredReferenceSpace[0];
           if (session.isAR) {
             refSpaceType = webXRSettings.ARRequiredReferenceSpace[0];
-            this.ctx.dontClearAlphaOnly = true;
+            if (!this.isWebGPUMode) {
+              this.ctx.dontClearAlphaOnly = true;
+            }
           }
     
           var onSessionEnded = this.onEndSession.bind(this);
