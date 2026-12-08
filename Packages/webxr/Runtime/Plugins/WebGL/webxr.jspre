@@ -1,5 +1,58 @@
 Module['WebXR'] = Module['WebXR'] || {};
 
+// WebGPU support. When a Unity 6 build targets WebGPU there is no WebGL context:
+// frames reach the XR compositor through the WebXR/WebGPU binding (XRGPUBinding).
+Module['WebXR'].gpuDevice = null;
+// Devices created from an XR compatible adapter. Only one of these can be used with XRGPUBinding.
+Module['WebXR'].xrCompatibleDevices = new WeakSet();
+
+if (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAdapter) {
+  (function () {
+    var requestAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
+    var captureDevice = function (adapter) {
+      if (adapter) {
+        var requestDevice = adapter.requestDevice.bind(adapter);
+        adapter.requestDevice = function (descriptor) {
+          return requestDevice(descriptor).then(function (device) {
+            if (device) {
+              Module['WebXR'].xrCompatibleDevices.add(device);
+            }
+            return device;
+          });
+        };
+      }
+      return adapter;
+    };
+    // XRGPUBinding needs a device created from an XR compatible adapter.
+    // Without WebXR, or when no XR compatible adapter is found, the original request is used,
+    // and the device is not marked as XR compatible, so VR and AR are reported as unsupported.
+    navigator.gpu.requestAdapter = function (options) {
+      if (!navigator.xr) {
+        return requestAdapter(options);
+      }
+      return requestAdapter(Object.assign({}, options, { xrCompatible: true })).then(function (adapter) {
+        return adapter ? captureDevice(adapter) : requestAdapter(options);
+      });
+    };
+  })();
+}
+
+// Unity's canvas texture is sampled when each eye is drawn into the XR projection layer.
+// The device that configures Unity's canvas is the one kept for XR, also after a device loss.
+if (typeof GPUCanvasContext !== 'undefined' && GPUCanvasContext.prototype.configure) {
+  (function () {
+    var configure = GPUCanvasContext.prototype.configure;
+    GPUCanvasContext.prototype.configure = function (config) {
+      if (config && (!Module['canvas'] || this.canvas === Module['canvas'])) {
+        Module['WebXR'].gpuDevice = Module['WebXR'].xrCompatibleDevices.has(config.device) ? config.device : null;
+        var usage = (config.usage !== undefined) ? config.usage : GPUTextureUsage.RENDER_ATTACHMENT;
+        config = Object.assign({}, config, { usage: usage | GPUTextureUsage.TEXTURE_BINDING });
+      }
+      return configure.call(this, config);
+    };
+  })();
+}
+
 setTimeout(function () {
     if (GL && GL.createContext)
     {
@@ -347,6 +400,18 @@ void main()
         this.BrowserObject = null;
         this.JSEventsObject = null;
         this.touchEventQueue = [];
+        this.isWebGPUMode = false;
+        this.xrGpuBinding = null;
+        this.xrGpuLayer = null;
+        this.xrGpuCanvasCtx = null;
+        this.xrGpuBlit = null;
+        this.xrSubImages = [];
+        this.xrViewsCount = 2;
+        this.xrEyeWidth = 0;
+        this.xrEyeHeight = 0;
+        this.xrSubImageWarned = false;
+        this.xrNotifyWaitFrames = 0;
+        this.xrProjectionMatrix = new Float32Array(16);
         this.init();
       }
 
@@ -387,7 +452,7 @@ void main()
         this.attachEventListeners();
         var thisXRMananger = this;
         navigator.xr.isSessionSupported('immersive-vr').then(function (supported) {
-          thisXRMananger.isVRSupported = supported;
+          thisXRMananger.isVRSupported = supported && thisXRMananger.canPresent(false);
           if (Module.WebXR.unityLoaded)
           {
             document.dispatchEvent(new CustomEvent('onVRSupportedCheck', { detail:{supported:thisXRMananger.isVRSupported} }));
@@ -396,7 +461,7 @@ void main()
         });
     
         navigator.xr.isSessionSupported('immersive-ar').then(function (supported) {
-          thisXRMananger.isARSupported = supported;
+          thisXRMananger.isARSupported = supported && thisXRMananger.canPresent(true);
           if (Module.WebXR.unityLoaded)
           {
             document.dispatchEvent(new CustomEvent('onARSupportedCheck', { detail:{supported:thisXRMananger.isARSupported} }));
@@ -428,12 +493,19 @@ void main()
         this.BrowserObject.mainLoop.pause();
         var thisXRMananger = this;
         var tempRender = function () {
+          if (thisXRMananger.isWebGPUMode) {
+            return;
+          }
           thisXRMananger.ctx.clearColor(0, 0, 0, 0);
           thisXRMananger.ctx.clear(thisXRMananger.ctx.COLOR_BUFFER_BIT | thisXRMananger.ctx.DEPTH_BUFFER_BIT);
         }
         window.requestAnimationFrame( tempRender );
+        var arRequiredFeatures = thisXRMananger.gameModule.WebXR.Settings.ARRequiredReferenceSpace;
+        if (thisXRMananger.isWebGPUMode) {
+          arRequiredFeatures = arRequiredFeatures.concat(['webgpu']);
+        }
         navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: thisXRMananger.gameModule.WebXR.Settings.ARRequiredReferenceSpace,
+          requiredFeatures: arRequiredFeatures,
           optionalFeatures: thisXRMananger.gameModule.WebXR.Settings.AROptionalFeatures
         }).then(function (session) {
           session.isImmersive = true;
@@ -458,12 +530,20 @@ void main()
         this.BrowserObject.mainLoop.pause();
         var thisXRMananger = this;
         var tempRender = function () {
+          if (thisXRMananger.isWebGPUMode) {
+            return;
+          }
           thisXRMananger.ctx.clearColor(0, 0, 0, 0);
           thisXRMananger.ctx.clear(thisXRMananger.ctx.COLOR_BUFFER_BIT | thisXRMananger.ctx.DEPTH_BUFFER_BIT);
         }
         window.requestAnimationFrame( tempRender );
+        var requiredFeatures = thisXRMananger.gameModule.WebXR.Settings.VRRequiredReferenceSpace;
+        if (thisXRMananger.isWebGPUMode) {
+          // Without the 'webgpu' feature the session can't be presented, so the browser should reject it.
+          requiredFeatures = requiredFeatures.concat(['webgpu']);
+        }
         navigator.xr.requestSession('immersive-vr', {
-          requiredFeatures: thisXRMananger.gameModule.WebXR.Settings.VRRequiredReferenceSpace,
+          requiredFeatures: requiredFeatures,
           optionalFeatures: thisXRMananger.gameModule.WebXR.Settings.VROptionalFeatures
         }).then(function (session) {
           session.isImmersive = true;
@@ -519,7 +599,10 @@ void main()
         HEAPF32[this.xrData.handLeft.enabledIndex] = 0; // XRHandData.enabled
         HEAPF32[this.xrData.handRight.enabledIndex] = 0; // XRHandData.enabled
 
-        this.gameModule.WebXR.OnEndXR();
+        // Unity is told that XR ended only if it was told that XR started.
+        if (this.didNotifyUnity) {
+          this.gameModule.WebXR.OnEndXR();
+        }
         this.didNotifyUnity = false;
         var pixelRatio = Module.devicePixelRatio || window.devicePixelRatio || 1;
         this.canvas.width = this.canvas.parentElement.clientWidth * pixelRatio;
@@ -529,8 +612,12 @@ void main()
           this.BrowserObject.pauseAsyncCallbacks();
         }
         this.BrowserObject.mainLoop.pause();
-        this.ctx.dontClearAlphaOnly = false;
-        this.ctx.bindFramebuffer(this.ctx.FRAMEBUFFER, null);
+        if (this.isWebGPUMode) {
+          this.endWebGPUSession();
+        } else {
+          this.ctx.dontClearAlphaOnly = false;
+          this.ctx.bindFramebuffer(this.ctx.FRAMEBUFFER, null);
+        }
         var thisXRMananger = this;
         window.setTimeout(function () {
           if (thisXRMananger.BrowserObject.resumeAsyncCallbacks) {
@@ -706,6 +793,10 @@ void main()
           this.BrowserObject = this.gameModule.WebXR.GetBrowserObject();
           this.BrowserObject.requestAnimationFrame = function (func) {
             if (thisXRMananger.xrSession && thisXRMananger.xrSession.isInSession) {
+              if (thisXRMananger.isWebGPUMode) {
+                // Unity finished rendering the current XR frame into the canvas.
+                thisXRMananger.blitWebGPUFrame();
+              }
               return thisXRMananger.xrSession.requestAnimationFrame(function (time, xrFrame) {
                 thisXRMananger.animate(xrFrame);
                 // Patch: dispatch Unity touch events inside XR rAF
@@ -720,6 +811,13 @@ void main()
               window.requestAnimationFrame(func);
             }
           };
+
+          // WebGPU builds have no WebGL context.
+          this.isWebGPUMode = !this.ctx;
+          if (this.isWebGPUMode) {
+            Module.WebXR.startRenderSpectatorCamera = function () {};
+            return;
+          }
 
           Module.WebXR.startRenderSpectatorCamera = function () {
             Module.WebXR.isSpectatorCameraRendering = true;
@@ -745,7 +843,9 @@ void main()
         Module.WebXR.unityLoaded = 'true';
     
         this.setGameModule(event.detail.module);
-    
+        this.isVRSupported = this.isVRSupported && this.canPresent(false);
+        this.isARSupported = this.isARSupported && this.canPresent(true);
+
         document.dispatchEvent(new CustomEvent('onARSupportedCheck', { detail:{supported:this.isARSupported} }));
         document.dispatchEvent(new CustomEvent('onVRSupportedCheck', { detail:{supported:this.isVRSupported} }));
     
@@ -999,38 +1099,302 @@ void main()
         }
       }
     
+      // A WebGPU build presents only through XRGPUBinding with Unity's device.
+      XRManager.prototype.canPresent = function (isAR) {
+        return !this.isWebGPUMode ||
+          (typeof XRGPUBinding !== 'undefined' && !!Module['WebXR'].gpuDevice);
+      }
+
+      XRManager.prototype.startWebGPULayer = function (session, webXRSettings) {
+        try {
+          var binding = new XRGPUBinding(session, Module['WebXR'].gpuDevice);
+          var layerInit = {
+            colorFormat: binding.getPreferredColorFormat ? binding.getPreferredColorFormat() : navigator.gpu.getPreferredCanvasFormat(),
+            textureUsage: GPUTextureUsage.RENDER_ATTACHMENT
+          };
+          if (webXRSettings.UseFramebufferScaleFactor) {
+            layerInit.scaleFactor = (webXRSettings.UseNativeResolution && binding.nativeProjectionScaleFactor)
+              ? binding.nativeProjectionScaleFactor : webXRSettings.FramebufferScaleFactor;
+          }
+          var layer = binding.createProjectionLayer(layerInit);
+          session.updateRenderState({ layers: [layer] });
+          this.xrGpuBinding = binding;
+          this.xrGpuLayer = layer;
+          this.xrGpuCanvasCtx = this.canvas.getContext('webgpu');
+          this.xrViewsCount = 2;
+          this.prepareWebGPUFrame();
+          return true;
+        } catch (error) {
+          console.error('WebXR: could not create the WebGPU projection layer: ' + error);
+          return false;
+        }
+      }
+
+      // Unity renders the eyes side by side into the canvas (sideBySide mirror blit).
+      // Unity reads canvas.width/height while Module.WebXR.isInXR is set.
+      XRManager.prototype.prepareWebGPUFrame = function () {
+        var layer = this.xrGpuLayer;
+        if (!layer) {
+          return;
+        }
+        var width = this.getWebGPUEyeWidth() * this.xrViewsCount;
+        var height = this.getWebGPUEyeHeight();
+        if (this.canvas.width != width || this.canvas.height != height) {
+          this.canvas.width = width;
+          this.canvas.height = height;
+        }
+      }
+
+      // The eye size comes from the sub image viewport once a frame was acquired:
+      // a layer texture can also hold both eyes side by side.
+      XRManager.prototype.getWebGPUEyeWidth = function () {
+        return this.xrEyeWidth || this.xrGpuLayer.textureWidth;
+      }
+
+      XRManager.prototype.getWebGPUEyeHeight = function () {
+        return this.xrEyeHeight || this.xrGpuLayer.textureHeight;
+      }
+
+      // In a WebGPU session the projection matrix is for a [0, 1] clip-space depth range.
+      // Unity expects [-1, 1], so the depth row of a copy is converted: z' = 2z - w.
+      XRManager.prototype.getProjectionMatrix = function (view) {
+        var matrix = view.projectionMatrix;
+        if (!this.isWebGPUMode) {
+          return matrix;
+        }
+        var converted = this.xrProjectionMatrix;
+        converted.set(matrix);
+        for (var column = 0; column < 4; column++) {
+          converted[column * 4 + 2] = 2 * matrix[column * 4 + 2] - matrix[column * 4 + 3];
+        }
+        return converted;
+      }
+
+      // Sub images are only valid during the current XRFrame.
+      XRManager.prototype.acquireWebGPUSubImages = function (pose) {
+        this.xrSubImages.length = 0;
+        if (!this.xrGpuLayer) {
+          return;
+        }
+        try {
+          for (var i = 0; i < pose.views.length; i++) {
+            var view = pose.views[i];
+            this.xrSubImages[view.eye === 'right' ? 1 : 0] = this.xrGpuBinding.getViewSubImage(this.xrGpuLayer, view);
+          }
+          var viewport = this.xrSubImages[0] && this.xrSubImages[0].viewport;
+          if (viewport) {
+            this.xrEyeWidth = viewport.width;
+            this.xrEyeHeight = viewport.height;
+          }
+        } catch (error) {
+          // The frame is skipped. Warn once, this can repeat every frame.
+          this.xrSubImages.length = 0;
+          if (!this.xrSubImageWarned) {
+            this.xrSubImageWarned = true;
+            console.warn('WebXR: getViewSubImage failed, skipping frames: ' + error);
+          }
+        }
+      }
+
+      XRManager.prototype.notifyUnityWebGPU = function (session, pose) {
+        var layer = this.xrGpuLayer;
+        if (!layer) {
+          return;
+        }
+        var eyeCount = 1;
+        for (var i = 0; i < pose.views.length; i++) {
+          if (pose.views[i].eye === 'right') {
+            eyeCount = 2;
+          }
+        }
+        this.xrViewsCount = eyeCount;
+        this.prepareWebGPUFrame();
+        var width = this.getWebGPUEyeWidth();
+        var height = this.getWebGPUEyeHeight();
+        var leftRect = { x: 0, y: 0, w: 1 / eyeCount, h: 1 };
+        var rightRect = { x: 0.5, y: 0, w: 0.5, h: 1 };
+        HEAPF32[Module.XRSharedArrayOffset + 46] = width;
+        HEAPF32[Module.XRSharedArrayOffset + 47] = height;
+        HEAPF32[Module.XRSharedArrayOffset + 48] = 0;
+        HEAPF32[Module.XRSharedArrayOffset + 49] = 0;
+        HEAPF32[Module.XRSharedArrayOffset + 50] = width;
+        HEAPF32[Module.XRSharedArrayOffset + 51] = height;
+        HEAPF32[Module.XRSharedArrayOffset + 52] = width;
+        HEAPF32[Module.XRSharedArrayOffset + 53] = 0;
+        HEAPF32[Module.XRSharedArrayOffset + 54] = eyeCount;
+        HEAPF32[Module.XRSharedArrayOffset + 55] = session.isAR ? 1 : 0;
+        HEAPF32[Module.XRSharedArrayOffset + 56] = width * eyeCount;
+        HEAPF32[Module.XRSharedArrayOffset + 57] = height;
+        if (session.isAR) {
+          this.gameModule.WebXR.OnStartAR(eyeCount, leftRect, rightRect);
+        } else {
+          this.gameModule.WebXR.OnStartVR(eyeCount, leftRect, rightRect);
+        }
+        this.gameModule.WebXR.OnVisibilityChange(session.visibilityState);
+        this.didNotifyUnity = true;
+      }
+
+      // Draws each half of the side by side canvas into its eye's sub image
+      // (array layer and viewport of the projection layer texture).
+      XRManager.prototype.blitWebGPUFrame = function () {
+        var subImages = this.xrSubImages;
+        var device = Module['WebXR'].gpuDevice;
+        if (!subImages[0] || !this.xrGpuCanvasCtx || !device) {
+          return;
+        }
+        try {
+          var format = subImages[0].colorTexture.format;
+          var blit = this.xrGpuBlit;
+          // The cached objects belong to one device, which changes if Unity creates a new one.
+          if (!blit || blit.format !== format || blit.device !== device) {
+            // The canvas holds sRGB encoded colors. An sRGB layer format encodes on write,
+            // so the colors are decoded first to avoid encoding them twice.
+            var output = /-srgb$/.test(format)
+              ? 'vec4f(select(pow((c.rgb + 0.055) / 1.055, vec3f(2.4)), c.rgb / 12.92, c.rgb <= vec3f(0.04045)), c.a)'
+              : 'c';
+            var shader = device.createShaderModule({ code: [
+              '@group(0) @binding(0) var src : texture_2d<f32>;',
+              '@group(0) @binding(1) var smp : sampler;',
+              '@group(0) @binding(2) var<uniform> area : vec2f;',
+              'struct V { @builtin(position) pos : vec4f, @location(0) uv : vec2f };',
+              '@vertex fn vs(@builtin(vertex_index) i : u32) -> V {',
+              '  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));',
+              '  var o : V;',
+              '  o.pos = vec4f(xy * 2.0 - 1.0, 0.0, 1.0);',
+              '  o.uv = vec2f(area.x + xy.x * area.y, 1.0 - xy.y);',
+              '  return o;',
+              '}',
+              '@fragment fn fs(v : V) -> @location(0) vec4f {',
+              '  let c = textureSampleLevel(src, smp, v.uv, 0.0);',
+              '  return ' + output + ';',
+              '}'
+            ].join('\n') });
+            blit = this.xrGpuBlit = {
+              device: device,
+              format: format,
+              pipeline: device.createRenderPipeline({
+                layout: 'auto',
+                vertex: { module: shader, entryPoint: 'vs' },
+                fragment: { module: shader, entryPoint: 'fs', targets: [{ format: format }] },
+                primitive: { topology: 'triangle-list' }
+              }),
+              sampler: device.createSampler({ magFilter: 'linear', minFilter: 'linear' }),
+              areas: [
+                device.createBuffer({ size: 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+                device.createBuffer({ size: 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+              ],
+              count: 0
+            };
+          }
+          var source = this.xrGpuCanvasCtx.getCurrentTexture().createView();
+          var count = subImages[1] ? 2 : 1;
+          // Each eye reads its part of the canvas: [start, width] in UV.
+          if (blit.count !== count) {
+            blit.count = count;
+            for (var area = 0; area < count; area++) {
+              device.queue.writeBuffer(blit.areas[area], 0, new Float32Array([area / count, 1 / count]));
+            }
+          }
+          var encoder = device.createCommandEncoder();
+          var previous = null;
+          for (var eye = 0; eye < count; eye++) {
+            var subImage = subImages[eye];
+            var viewDescriptor = subImage.getViewDescriptor();
+            // Clearing would erase the other eye when both share one texture layer.
+            var sharesLayer = previous && previous.texture === subImage.colorTexture &&
+              (previous.layer || 0) === (viewDescriptor.baseArrayLayer || 0);
+            previous = { texture: subImage.colorTexture, layer: viewDescriptor.baseArrayLayer };
+            var pass = encoder.beginRenderPass({
+              colorAttachments: [{
+                view: subImage.colorTexture.createView(viewDescriptor),
+                loadOp: sharesLayer ? 'load' : 'clear',
+                storeOp: 'store',
+                clearValue: { r: 0, g: 0, b: 0, a: 1 }
+              }]
+            });
+            var viewport = subImage.viewport;
+            pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, 0, 1);
+            pass.setPipeline(blit.pipeline);
+            pass.setBindGroup(0, device.createBindGroup({
+              layout: blit.pipeline.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: source },
+                { binding: 1, resource: blit.sampler },
+                { binding: 2, resource: { buffer: blit.areas[eye] } }
+              ]
+            }));
+            pass.draw(3);
+            pass.end();
+          }
+          device.queue.submit([encoder.finish()]);
+        } catch (error) {
+          console.warn('WebXR: WebGPU frame blit failed: ' + error);
+        }
+        subImages.length = 0;
+      }
+
+      XRManager.prototype.endWebGPUSession = function () {
+        this.xrGpuBinding = null;
+        this.xrGpuLayer = null;
+        this.xrGpuCanvasCtx = null;
+        this.xrSubImages.length = 0;
+        this.xrEyeWidth = 0;
+        this.xrEyeHeight = 0;
+        this.xrSubImageWarned = false;
+        this.xrNotifyWaitFrames = 0;
+      }
+
       XRManager.prototype.onSessionStarted = function (session) {
         var webXRSettings = this.gameModule.WebXR.Settings;
-        var glLayerOptions = {
-          alpha: true,
-          antialias: true,
-          depth: true,
-          stencil: true
-        };
-        if (webXRSettings.UseFramebufferScaleFactor) {
-          var scaleFactor = webXRSettings.FramebufferScaleFactor;
-          if (webXRSettings.UseNativeResolution && XRWebGLLayer.getNativeFramebufferScaleFactor) {
-            scaleFactor = XRWebGLLayer.getNativeFramebufferScaleFactor(session);
+        var glLayer = null;
+        if (this.isWebGPUMode) {
+          if (!this.startWebGPULayer(session, webXRSettings)) {
+            // Unity never started XR, so the session ends here without notifying Unity.
+            session.isInSession = false;
+            session.end().catch(function () {});
+            this.endWebGPUSession();
+            if (this.BrowserObject.resumeAsyncCallbacks) {
+              this.BrowserObject.resumeAsyncCallbacks();
+            }
+            this.BrowserObject.mainLoop.resume();
+            return;
           }
-          glLayerOptions.framebufferScaleFactor = scaleFactor;
+        } else {
+          var glLayerOptions = {
+            alpha: true,
+            antialias: true,
+            depth: true,
+            stencil: true
+          };
+          if (webXRSettings.UseFramebufferScaleFactor) {
+            var scaleFactor = webXRSettings.FramebufferScaleFactor;
+            if (webXRSettings.UseNativeResolution && XRWebGLLayer.getNativeFramebufferScaleFactor) {
+              scaleFactor = XRWebGLLayer.getNativeFramebufferScaleFactor(session);
+            }
+            glLayerOptions.framebufferScaleFactor = scaleFactor;
+          }
+          glLayer = new XRWebGLLayer(session, this.ctx, glLayerOptions);
+          session.updateRenderState({ baseLayer: glLayer });
         }
-        var glLayer = new XRWebGLLayer(session, this.ctx, glLayerOptions);
-        session.updateRenderState({ baseLayer: glLayer });
         
         var refSpaceType = 'viewer';
         if (session.isImmersive) {
           refSpaceType = webXRSettings.VRRequiredReferenceSpace[0];
           if (session.isAR) {
             refSpaceType = webXRSettings.ARRequiredReferenceSpace[0];
-            this.ctx.dontClearAlphaOnly = true;
+            if (!this.isWebGPUMode) {
+              this.ctx.dontClearAlphaOnly = true;
+            }
           }
     
           var onSessionEnded = this.onEndSession.bind(this);
           session.addEventListener('end', onSessionEnded);
     
-          this.canvas.width = glLayer.framebufferWidth;
-          this.canvas.height = glLayer.framebufferHeight;
-          
+          if (glLayer) {
+            this.canvas.width = glLayer.framebufferWidth;
+            this.canvas.height = glLayer.framebufferHeight;
+          }
+
           session.addEventListener('select', this.onInputEvent);
           session.addEventListener('selectstart', this.onInputEvent);
           session.addEventListener('selectend', this.onInputEvent);
@@ -1080,22 +1444,26 @@ void main()
         
         var glLayer = session.renderState.baseLayer;
         
-        if (this.canvas.width != glLayer.framebufferWidth ||
-            this.canvas.height != glLayer.framebufferHeight)
-        {
-          this.canvas.width = glLayer.framebufferWidth;
-          this.canvas.height = glLayer.framebufferHeight;
-        }
-
-        Module.WebXR.isSpectatorCameraRendering = false;
-        this.ctx.bindFramebuffer(this.ctx.FRAMEBUFFER, glLayer.framebuffer);
-        if (session.isAR) {
-          // Workaround for Chromium depth bug https://bugs.chromium.org/p/chromium/issues/detail?id=1167450#c21
-          this.ctx.depthMask(false);
-          this.ctx.clear(this.ctx.DEPTH_BUFFER_BIT);
-          this.ctx.depthMask(true);
+        if (this.isWebGPUMode) {
+          this.prepareWebGPUFrame();
         } else {
-          this.ctx.clear(this.ctx.COLOR_BUFFER_BIT | this.ctx.DEPTH_BUFFER_BIT);
+          if (this.canvas.width != glLayer.framebufferWidth ||
+              this.canvas.height != glLayer.framebufferHeight)
+          {
+            this.canvas.width = glLayer.framebufferWidth;
+            this.canvas.height = glLayer.framebufferHeight;
+          }
+
+          Module.WebXR.isSpectatorCameraRendering = false;
+          this.ctx.bindFramebuffer(this.ctx.FRAMEBUFFER, glLayer.framebuffer);
+          if (session.isAR) {
+            // Workaround for Chromium depth bug https://bugs.chromium.org/p/chromium/issues/detail?id=1167450#c21
+            this.ctx.depthMask(false);
+            this.ctx.clear(this.ctx.DEPTH_BUFFER_BIT);
+            this.ctx.depthMask(true);
+          } else {
+            this.ctx.clear(this.ctx.COLOR_BUFFER_BIT | this.ctx.DEPTH_BUFFER_BIT);
+          }
         }
         
         var pose = frame.getViewerPose(session.refSpace);
@@ -1115,7 +1483,7 @@ void main()
           var view = pose.views[i];
           var transformMatrix = view.transform.matrix;
           if (view.eye === "left" || view.eye === "none") {
-            HEAPF32.set(view.projectionMatrix, Module.XRSharedArrayOffset); // leftProjectionMatrix
+            HEAPF32.set(this.getProjectionMatrix(view), Module.XRSharedArrayOffset); // leftProjectionMatrix
             this.quaternionFromMatrix(0, transformMatrix, xrData.leftViewRotation);
             xrData.leftViewRotation[0] = -xrData.leftViewRotation[0];
             xrData.leftViewRotation[1] = -xrData.leftViewRotation[1];
@@ -1125,7 +1493,7 @@ void main()
             HEAPF32.set(xrData.leftViewRotation, Module.XRSharedArrayOffset + 32); // leftViewRotation
             HEAPF32.set(xrData.leftViewPosition, Module.XRSharedArrayOffset + 40); // leftViewPosition
           } else if (view.eye === 'right') {
-            HEAPF32.set(view.projectionMatrix, Module.XRSharedArrayOffset + 16); // rightProjectionMatrix
+            HEAPF32.set(this.getProjectionMatrix(view), Module.XRSharedArrayOffset + 16); // rightProjectionMatrix
             this.quaternionFromMatrix(0, transformMatrix, xrData.rightViewRotation);
             xrData.rightViewRotation[0] = -xrData.rightViewRotation[0];
             xrData.rightViewRotation[1] = -xrData.rightViewRotation[1];
@@ -1137,6 +1505,10 @@ void main()
           }
         }
     
+        if (this.isWebGPUMode) {
+          this.acquireWebGPUSubImages(pose);
+        }
+
         this.getXRControllersData(frame, session.inputSources, session.refSpace, xrData);
     
         if (session.isAR && this.viewerHitTestSource) {
@@ -1174,7 +1546,15 @@ void main()
           this.gameModule.WebXR.OnInputProfiles(JSON.stringify(inputProfiles));
         }
         
-        if (!this.didNotifyUnity)
+        // Unity gets the eye size from the first sub image. Without one after about 90 frames,
+        // the layer texture size is used.
+        if (!this.didNotifyUnity && this.isWebGPUMode &&
+            (this.xrSubImages[0] || ++this.xrNotifyWaitFrames > 90))
+        {
+          this.notifyUnityWebGPU(session, pose);
+        }
+
+        if (!this.didNotifyUnity && !this.isWebGPUMode)
         {
           var eyeCount = 1;
           var leftRect = {

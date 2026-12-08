@@ -55,11 +55,21 @@ namespace WebXR.Interactions
 
     private void TryUpdateCameraState()
     {
-      bool newState = enableInXR && currentXRState != WebXRState.NORMAL;
+      bool newState = enableInXR && currentXRState != WebXRState.NORMAL && IsSupportedInXR();
       if (_camera.enabled != newState)
       {
         _camera.enabled = newState;
       }
+    }
+
+    // In WebGPU builds the canvas is the source of the headset image, so the camera would replace it.
+    public static bool IsSupportedInXR()
+    {
+#if UNITY_6000_0_OR_NEWER
+      return SystemInfo.graphicsDeviceType != GraphicsDeviceType.WebGPU;
+#else
+      return true;
+#endif
     }
 
     public void EnableCameraInXR(bool value)
